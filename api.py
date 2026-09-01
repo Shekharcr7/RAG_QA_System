@@ -1,69 +1,92 @@
 """
-FastAPI service exposing the RAG pipeline as an HTTP API.
+FastAPI service exposing the LangChain-based RAG pipeline as an HTTP API.
 
 Run with:  uvicorn api:app --reload
 Docs at:   http://localhost:8000/docs
-"""
-from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException
+There is no pre-indexed `data/` folder: call POST /index with the documents
+you want to search (multipart file upload) before calling POST /ask.
+"""
+import os
+import shutil
+import tempfile
+from typing import List, Optional
+
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel
 
-from src.rag_pipeline import RAGPipeline
+from src.pipeline import RAGPipeline
 
-pipeline: RAGPipeline | None = None
+app = FastAPI(title="RAG Q&A API (LangChain)")
+
+pipeline: Optional[RAGPipeline] = None
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
+@app.post("/index")
+async def build_index(
+    files: List[UploadFile] = File(..., description="PDF, TXT, or MD files to index"),
+    llm_model: str = Form("llama3.2"),
+):
+    """Upload one or more documents and (re)build the RAG index from them."""
     global pipeline
-    pipeline = RAGPipeline()
+    tmp_dir = tempfile.mkdtemp()
+    file_paths = []
     try:
-        pipeline.build_index("data", reset=True)
-    except ValueError:
-        pass  # allow startup with an empty data/ dir; call /index later
-    yield
+        for f in files:
+            path = os.path.join(tmp_dir, f.filename)
+            with open(path, "wb") as out:
+                shutil.copyfileobj(f.file, out)
+            file_paths.append(path)
 
-
-app = FastAPI(title="RAG Q&A API", lifespan=lifespan)
+        pipeline = RAGPipeline(llm_model=llm_model)
+        n_chunks = pipeline.build_index_from_files(file_paths, reset=True)
+        return {
+            "status": "ok",
+            "files_indexed": len(file_paths),
+            "chunks_indexed": n_chunks,
+        }
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 class AskRequest(BaseModel):
     query: str
-    top_k: int | None = None
+    top_k: Optional[int] = None
 
 
 class SourceOut(BaseModel):
     source: str
     page: int
-    score: float
     text: str
 
 
 class AskResponse(BaseModel):
     query: str
     answer: str
-    sources: list[SourceOut]
+    sources: List[SourceOut]
     retrieval_latency_s: float
     generation_latency_s: float
-
-
-@app.post("/index")
-def rebuild_index(data_dir: str = "data"):
-    n = pipeline.build_index(data_dir, reset=True)
-    return {"status": "ok", "chunks_indexed": n}
 
 
 @app.post("/ask", response_model=AskResponse)
 def ask(req: AskRequest):
     if pipeline is None or pipeline.retriever is None:
-        raise HTTPException(status_code=400, detail="Index not built yet. Call POST /index first.")
+        raise HTTPException(
+            status_code=400,
+            detail="Index not built yet. Call POST /index with document uploads first.",
+        )
     result = pipeline.ask(req.query, top_k=req.top_k)
     return AskResponse(
         query=result.query,
         answer=result.answer,
         sources=[
-            SourceOut(source=s.source, page=s.page, score=s.score, text=s.text)
+            SourceOut(
+                source=s.metadata.get("source", "unknown"),
+                page=s.metadata.get("page", 0),
+                text=s.page_content,
+            )
             for s in result.sources
         ],
         retrieval_latency_s=result.retrieval_latency_s,

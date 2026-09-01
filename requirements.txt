@@ -1,13 +1,25 @@
-pypdf==5.1.0
-sentence-transformers==3.3.1
+# LangChain core + integrations
+langchain>=0.3.19,<0.4.0
+langchain-core>=0.3.35,<0.4.0
+langchain-community>=0.3.16,<0.4.0
+langchain-text-splitters>=0.3.6,<0.4.0
+langchain-chroma>=0.2.0,<0.3.0
+langchain-huggingface>=0.1.2,<0.2.0
+langchain-ollama>=0.2.2,<0.3.0
+
+# Retrieval building blocks used by langchain-community retrievers
 chromadb==0.5.23
 rank-bm25==0.2.2
-ollama==0.4.4
+sentence-transformers==3.3.1
+pypdf==5.1.0
+
+# Apps
 streamlit==1.40.2
 fastapi==0.115.6
 uvicorn==0.32.1
+python-multipart==0.0.20
+
+# Misc
 pydantic==2.10.3
 python-dotenv==1.0.1
-numpy==1.26.4
-tqdm==4.67.1
 pytest==8.3.4

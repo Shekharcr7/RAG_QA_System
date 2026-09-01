@@ -1,54 +1,57 @@
-"""Thin wrapper around ChromaDB for persisting and querying chunk embeddings."""
+"""ChromaDB vector store, built and queried entirely through langchain-chroma."""
 from __future__ import annotations
 
 from typing import List
 
-import numpy as np
+from langchain_chroma import Chroma
+from langchain_core.documents import Document
+from langchain_core.embeddings import Embeddings
 
 from .config import settings
-from .ingest import Chunk
 
 
-class VectorStore:
-    def __init__(self, persist_dir: str | None = None, collection_name: str | None = None):
-        import chromadb  # lazy import: keeps this module light for unit testing
-        self.client = chromadb.PersistentClient(path=persist_dir or settings.chroma_persist_dir)
-        self.collection = self.client.get_or_create_collection(
-            name=collection_name or settings.collection_name,
-            metadata={"hnsw:space": "cosine"},
-        )
+def build_vectorstore(
+    documents: List[Document],
+    embeddings: Embeddings,
+    persist_dir: str | None = None,
+    collection_name: str | None = None,
+    reset: bool = True,
+) -> Chroma:
+    """Embed `documents` and (re)build the persisted Chroma collection."""
+    persist_dir = persist_dir or settings.chroma_persist_dir
+    collection_name = collection_name or settings.collection_name
 
-    def add_chunks(self, chunks: List[Chunk], embeddings: np.ndarray) -> None:
-        if not chunks:
-            return
-        self.collection.add(
-            ids=[c.chunk_id for c in chunks],
-            embeddings=embeddings.tolist(),
-            documents=[c.text for c in chunks],
-            metadatas=[{"source": c.source, "page": c.page} for c in chunks],
-        )
+    if reset:
+        try:
+            Chroma(
+                collection_name=collection_name,
+                embedding_function=embeddings,
+                persist_directory=persist_dir,
+            ).delete_collection()
+        except Exception:
+            pass  # nothing to delete yet on first run
 
-    def query(self, query_embedding: np.ndarray, top_k: int = 10) -> List[dict]:
-        results = self.collection.query(
-            query_embeddings=[query_embedding.tolist()],
-            n_results=top_k,
-        )
-        out = []
-        for i in range(len(results["ids"][0])):
-            out.append({
-                "chunk_id": results["ids"][0][i],
-                "text": results["documents"][0][i],
-                "source": results["metadatas"][0][i]["source"],
-                "page": results["metadatas"][0][i]["page"],
-                "distance": results["distances"][0][i],
-            })
-        return out
+    ids = [doc.metadata.get("chunk_id") for doc in documents]
+    use_ids = ids if all(ids) else None
 
-    def count(self) -> int:
-        return self.collection.count()
+    return Chroma.from_documents(
+        documents=documents,
+        embedding=embeddings,
+        collection_name=collection_name,
+        persist_directory=persist_dir,
+        ids=use_ids,
+        collection_metadata={"hnsw:space": "cosine"},
+    )
 
-    def reset(self) -> None:
-        self.client.delete_collection(self.collection.name)
-        self.collection = self.client.get_or_create_collection(
-            name=self.collection.name, metadata={"hnsw:space": "cosine"}
-        )
+
+def load_vectorstore(
+    embeddings: Embeddings,
+    persist_dir: str | None = None,
+    collection_name: str | None = None,
+) -> Chroma:
+    """Reopen an already-persisted Chroma collection without re-embedding."""
+    return Chroma(
+        collection_name=collection_name or settings.collection_name,
+        embedding_function=embeddings,
+        persist_directory=persist_dir or settings.chroma_persist_dir,
+    )

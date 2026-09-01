@@ -1,19 +1,16 @@
 """
-Evaluation harness for the RAG pipeline.
+Evaluation harness for the LangChain-based RAG pipeline.
 
-This is the piece that turns "I built a RAG demo" into "I measured and
-improved a RAG system" on a resume. It reports:
-
+Reports:
   1. Retrieval quality  -- hit rate@k and precision@k against a labeled
      eval set (did we retrieve a chunk from the expected source/page?)
-  2. Answer faithfulness -- an LLM-as-judge score (1-5) for whether the
-     generated answer is actually supported by the retrieved context
-     (catches hallucination even when retrieval succeeded)
-  3. Latency            -- retrieval vs generation time, so you can talk
-     about the speed/quality tradeoff of reranking, top_k, etc.
+  2. Answer faithfulness -- an LLM-as-judge score (1-5), via the same
+     ChatOllama model used elsewhere, for whether the generated answer is
+     supported by the retrieved context.
+  3. Latency            -- retrieval vs generation time.
 
 Usage:
-    python -m src.evaluate --eval-file eval/eval_questions.json
+    python -m src.evaluate --eval-file eval/eval_questions.json data/report.pdf data/notes.txt
 """
 from __future__ import annotations
 
@@ -23,8 +20,10 @@ import statistics
 from dataclasses import asdict, dataclass
 from typing import List
 
+from .chain import format_docs
 from .config import settings
-from .rag_pipeline import RAGPipeline, RAGResult
+from .llm import get_llm
+from .pipeline import RAGPipeline, RAGResult
 
 JUDGE_PROMPT = """You are grading whether an AI-generated answer is faithful \
 to (i.e. fully supported by, with no fabricated claims) the given context.
@@ -70,24 +69,21 @@ def _is_expected_hit(result: RAGResult, expected: List[dict]) -> tuple[bool, flo
     expected_keys = {(e["source"], e.get("page")) for e in expected}
     matched = 0
     for s in result.sources:
-        if (s.source, s.page) in expected_keys or any(s.source == e["source"] for e in expected):
+        source = s.metadata.get("source")
+        page = s.metadata.get("page")
+        if (source, page) in expected_keys or any(source == e["source"] for e in expected):
             matched += 1
     hit = matched > 0
     precision = matched / len(result.sources) if result.sources else 0.0
     return hit, precision
 
 
-def judge_faithfulness(result: RAGResult) -> int:
-    import ollama  # lazy import: keeps this module light for unit testing
-    context = "\n\n".join(s.text for s in result.sources)
+def judge_faithfulness(result: RAGResult, judge_model: str | None = None) -> int:
+    judge = get_llm(judge_model or settings.ollama_llm_model, temperature=0.0)
+    context = format_docs(result.sources)
     prompt = JUDGE_PROMPT.format(context=context, question=result.query, answer=result.answer)
-    client = ollama.Client(host=settings.ollama_host)
-    response = client.chat(
-        model=settings.ollama_judge_model,
-        messages=[{"role": "user", "content": prompt}],
-        options={"temperature": 0.0},
-    )
-    text = response["message"]["content"].strip()
+    response = judge.invoke(prompt)
+    text = response.content.strip()
     for ch in text:
         if ch.isdigit() and 1 <= int(ch) <= 5:
             return int(ch)
@@ -100,14 +96,16 @@ def run_evaluation(pipeline: RAGPipeline, eval_cases: List[EvalCase]) -> List[Ev
         result = pipeline.ask(case.question)
         hit, precision = _is_expected_hit(result, case.expected_sources)
         faithfulness = judge_faithfulness(result) if result.sources else 1
-        outcomes.append(EvalOutcome(
-            question=case.question,
-            hit=hit,
-            precision_at_k=precision,
-            faithfulness=faithfulness,
-            retrieval_latency_s=result.retrieval_latency_s,
-            generation_latency_s=result.generation_latency_s,
-        ))
+        outcomes.append(
+            EvalOutcome(
+                question=case.question,
+                hit=hit,
+                precision_at_k=precision,
+                faithfulness=faithfulness,
+                retrieval_latency_s=result.retrieval_latency_s,
+                generation_latency_s=result.generation_latency_s,
+            )
+        )
     return outcomes
 
 
@@ -127,12 +125,14 @@ def summarize(outcomes: List[EvalOutcome]) -> dict:
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--eval-file", default="eval/eval_questions.json")
-    parser.add_argument("--data-dir", default="data")
     parser.add_argument("--output", default="eval/results.json")
+    parser.add_argument(
+        "files", nargs="+", help="Document files to index before evaluating (.pdf/.txt/.md)"
+    )
     args = parser.parse_args()
 
     pipeline = RAGPipeline()
-    pipeline.build_index(args.data_dir)
+    pipeline.build_index_from_files(args.files)
 
     eval_cases = load_eval_set(args.eval_file)
     outcomes = run_evaluation(pipeline, eval_cases)
