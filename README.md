@@ -1,4 +1,4 @@
-# RAG Q&A System — LangChain Edition
+# RAG Q&A System — LangChain
 
 A retrieval-augmented generation (RAG) question-answering system built entirely on LangChain. Upload PDF, TXT, or Markdown documents, and ask questions answered strictly from their content — with inline source citations, hybrid search, and a local LLM (no API keys required).
 
